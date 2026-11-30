@@ -353,13 +353,9 @@ def start_practice(mode=None):
         state.test_words = [w for w in state.vocab_words if state.definitions.get(w)]
         random.shuffle(state.test_words)
     else:
-        # The spelling test covers both spelling and vocabulary words, except on Ethan's lists,
-        # which only test the spelling words (the name is checked in any capitalization)
+        # The spelling test only covers spelling words; vocabulary words are never spelling-tested
         name = state.list_name or state.get("list_name_input", "")
-        if "ethan" in name.lower():
-            state.test_words = list(state.spelling_words)
-        else:
-            state.test_words = state.spelling_words + state.vocab_words
+        state.test_words = list(state.spelling_words)
         if not state.test_words:
             state.notice = f"{name} has no spelling words to test yet."
             go("view")
@@ -497,7 +493,7 @@ elif state.screen in ("review", "view"):
         delete_col.button("✕", key=f"delete{i}", on_click=delete_row, args=(i,), help="Delete this word")
     st.button("+ Add spelling word", on_click=add_row, args=(False,))
 
-    st.markdown("**Vocabulary words** (spelling test and definition test)")
+    st.markdown("**Vocabulary words** (definition test only)")
     for i in state.vocab_ids:
         word_col, definition_col, move_col, delete_col = st.columns([3, 5, 2, 1], vertical_alignment="center")
         word_col.text_input("Word", key=f"w{i}", label_visibility="collapsed", placeholder="Word")
