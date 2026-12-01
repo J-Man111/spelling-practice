@@ -313,6 +313,29 @@ def say(text):
     )
 
 
+def disable_spellcheck():
+    # Streamlit's text inputs have no spellcheck option, so switch off the browser's red underlines
+    # (and phone autocorrect, which would fix the spelling for you) from a tiny hidden frame.
+    # The observer catches the answer box again whenever Streamlit redraws it.
+    components.html(
+        """<script>
+        const doc = window.parent.document;
+        function quiet() {
+            doc.querySelectorAll("input[type=text], input:not([type]), textarea").forEach(el => {
+                if (el.getAttribute("spellcheck") !== "false") {
+                    el.setAttribute("spellcheck", "false");
+                    el.setAttribute("autocorrect", "off");
+                    el.setAttribute("autocapitalize", "off");
+                }
+            });
+        }
+        quiet();
+        new MutationObserver(quiet).observe(doc.body, {childList: true, subtree: true});
+        </script>""",
+        height=0,
+    )
+
+
 def voice_picker():
     components.html(
         f"""
@@ -560,6 +583,7 @@ elif state.screen == "practice":
     with st.form("answer_form", clear_on_submit=True):
         answer = st.text_input("Your answer", autocomplete="off")
         submitted = st.form_submit_button("Check", type="primary")
+    disable_spellcheck()
     if state.mode == "spelling" and (st.button("Hear again") or not submitted or answer == ""):
         say(word)
     elif submitted and answer != "":
