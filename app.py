@@ -1,3 +1,4 @@
+import base64
 import html
 import json
 import os
@@ -149,37 +150,118 @@ def look_up_definition(word):
     return ""
 
 
+# Where lists are kept. On Streamlit Cloud the app's own files are wiped whenever it restarts, so if
+# GITHUB_TOKEN and GITHUB_REPO are set in the secrets, lists are kept in that GitHub repo instead.
+# Otherwise they're kept in the local lists folder.
+
+def github_settings():
+    token, repo = get_secret("GITHUB_TOKEN"), get_secret("GITHUB_REPO")
+    if token and repo:
+        return token, repo, get_secret("GITHUB_BRANCH"), get_secret("GITHUB_FOLDER", "lists").strip("/")
+    return None
+
+
+def github_request(method, path, body=None):
+    # Calls GitHub's contents API for a file or folder in the lists repo; returns the parsed reply
+    token, repo, branch, folder = github_settings()
+    url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(folder + '/' + path if path else folder)}"
+    if branch and method == "GET":
+        url += "?ref=" + urllib.parse.quote(branch)
+    if branch and body is not None:
+        body["branch"] = branch
+    request = urllib.request.Request(
+        url, method=method, data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                 "User-Agent": "SpellingPractice/1.0"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def github_file(name):
+    # Returns (text, sha) for a saved list, or (None, None) if there's no such list
+    try:
+        reply = github_request("GET", name + ".txt")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, None
+        raise
+    return base64.b64decode(reply["content"]).decode("utf-8"), reply["sha"]
+
+
+def list_names():
+    if github_settings():
+        try:
+            items = github_request("GET", "")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:  # the folder doesn't exist until the first list is saved
+                return []
+            raise
+        names = [item["name"] for item in items if item.get("type") == "file"]
+    else:
+        names = os.listdir(LISTS_DIR)
+    return sorted(n[:-4] for n in names if n.endswith(".txt"))
+
+
+def read_list_text(name):
+    if github_settings():
+        return github_file(name)[0] or ""
+    with open(os.path.join(LISTS_DIR, name + ".txt"), encoding="utf-8") as f:
+        return f.read()
+
+
+def write_list_text(name, text):
+    if github_settings():
+        body = {"message": f"Save {name}", "content": base64.b64encode(text.encode("utf-8")).decode()}
+        sha = github_file(name)[1]
+        if sha:  # GitHub needs the current version's id to replace an existing file
+            body["sha"] = sha
+        github_request("PUT", name + ".txt", body)
+    else:
+        with open(os.path.join(LISTS_DIR, name + ".txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+
+
+def delete_list_file(name):
+    if github_settings():
+        sha = github_file(name)[1]
+        if sha:
+            github_request("DELETE", name + ".txt", {"message": f"Delete {name}", "sha": sha})
+    else:
+        os.remove(os.path.join(LISTS_DIR, name + ".txt"))
+
+
+def storage_error(action, error):
+    st.error(f"Couldn't {action}: {error}. Check the GitHub settings in the app's secrets.")
+
+
 def load_list(name):
     # Spelling words come first, then the [Vocabulary] line, then "word<tab>definition" lines
     spelling_words, vocab_words, definitions = [], [], {}
     in_vocab = False
-    with open(os.path.join(LISTS_DIR, name + ".txt")) as f:
-        for line in f:
-            if line.strip() == VOCAB_HEADER:
-                in_vocab = True
-                continue
-            word, _, definition = line.strip().partition("\t")
-            word, definition = word.strip(), definition.strip()
-            if not word:
-                continue
-            # Older lists kept definitions next to spelling words; treat those as vocabulary words
-            if in_vocab or definition:
-                vocab_words.append(word)
-                if definition:
-                    definitions[word] = definition
-            else:
-                spelling_words.append(word)
+    for line in read_list_text(name).splitlines():
+        if line.strip() == VOCAB_HEADER:
+            in_vocab = True
+            continue
+        word, _, definition = line.strip().partition("\t")
+        word, definition = word.strip(), definition.strip()
+        if not word:
+            continue
+        # Older lists kept definitions next to spelling words; treat those as vocabulary words
+        if in_vocab or definition:
+            vocab_words.append(word)
+            if definition:
+                definitions[word] = definition
+        else:
+            spelling_words.append(word)
     return spelling_words, vocab_words, definitions
 
 
 def save_list(name, spelling_words, vocab_words, definitions):
-    with open(os.path.join(LISTS_DIR, name + ".txt"), "w") as f:
-        for word in spelling_words:
-            f.write(word + "\n")
-        if vocab_words:
-            f.write(VOCAB_HEADER + "\n")
-            for word in vocab_words:
-                f.write(f"{word}\t{definitions.get(word, '')}\n")
+    lines = list(spelling_words)
+    if vocab_words:
+        lines.append(VOCAB_HEADER)
+        lines += [f"{word}\t{definitions.get(word, '')}" for word in vocab_words]
+    write_list_text(name, "".join(line + "\n" for line in lines))
 
 
 state = st.session_state
@@ -406,7 +488,11 @@ st.caption("Listen to each word and type how it's spelled, or read a definition 
 if state.screen == "home":
     show_notice()
     st.subheader("Saved lists")
-    saved_lists = sorted(f[:-4] for f in os.listdir(LISTS_DIR) if f.endswith(".txt"))
+    try:
+        saved_lists = list_names()
+    except Exception as e:
+        storage_error("load the saved lists", e)
+        saved_lists = []
     if not saved_lists:
         st.write("No saved lists yet.")
     for name in saved_lists:
@@ -416,10 +502,13 @@ if state.screen == "home":
             st.warning(f"Delete {name} for good? This can't be undone.")
             yes_col, no_col = st.columns(2)
             if yes_col.button("Yes, delete it", key="yes_del_" + name, type="primary", use_container_width=True):
-                os.remove(os.path.join(LISTS_DIR, name + ".txt"))
-                state.confirm_delete = None
-                state.notice = f"Deleted {name}."
-                st.rerun()
+                try:
+                    delete_list_file(name)
+                    state.confirm_delete = None
+                    state.notice = f"Deleted {name}."
+                    st.rerun()
+                except Exception as e:
+                    storage_error(f"delete {name}", e)
             if no_col.button("Cancel", key="no_del_" + name, use_container_width=True):
                 state.confirm_delete = None
                 st.rerun()
@@ -432,7 +521,11 @@ if state.screen == "home":
             state.confirm_delete = name
             st.rerun()
         if spelling or definition or view:
-            state.spelling_words, state.vocab_words, state.definitions = load_list(name)
+            try:
+                state.spelling_words, state.vocab_words, state.definitions = load_list(name)
+            except Exception as e:
+                storage_error(f"open {name}", e)
+                continue
             state.list_name = name
             if spelling:
                 start_practice("spelling")
@@ -561,12 +654,17 @@ elif state.screen in ("review", "view"):
             state.spelling_words = [w for w, _ in spelling_pairs]
             state.vocab_words = [w for w, _ in vocab_pairs]
             state.definitions = {w: d for w, d in vocab_pairs if d}
+            saved = True
             if save:
-                save_list(name, state.spelling_words, state.vocab_words, state.definitions)
-            if viewing:
+                try:
+                    save_list(name, state.spelling_words, state.vocab_words, state.definitions)
+                except Exception as e:
+                    storage_error(f"save {name}", e)
+                    saved = False
+            if saved and viewing:
                 st.success(f"Saved {len(state.spelling_words)} spelling words and "
                            f"{len(state.vocab_words)} vocabulary words to {name}.")
-            else:
+            elif saved:
                 start_practice("spelling")
 
 elif state.screen == "practice":
