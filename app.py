@@ -231,7 +231,16 @@ def delete_list_file(name):
 
 
 def storage_error(action, error):
-    st.error(f"Couldn't {action}: {error}. Check the GitHub settings in the app's secrets.")
+    settings = github_settings()
+    if settings and isinstance(error, urllib.error.HTTPError) and error.code in (401, 403, 404):
+        # GitHub answers 404 for a repo that doesn't exist and for one the token isn't allowed to see
+        _, repo, branch, _ = settings
+        st.error(f"Couldn't {action}: GitHub said {error.code} for the repo \"{repo}\""
+                 + (f" (branch \"{branch}\")" if branch else "") + ". Check that GITHUB_REPO is spelled "
+                 "exactly like the repo (owner/name), and that the token has access to that repo with "
+                 "Contents set to Read and write.")
+    else:
+        st.error(f"Couldn't {action}: {error}. Check the GitHub settings in the app's secrets.")
 
 
 def load_list(name):
