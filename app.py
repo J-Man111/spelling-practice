@@ -230,15 +230,53 @@ def delete_list_file(name):
         os.remove(os.path.join(LISTS_DIR, name + ".txt"))
 
 
+def github_api_status(url):
+    # Asks GitHub for a page with the token; returns (HTTP status, parsed reply or None)
+    token = github_settings()[0]
+    request = urllib.request.Request(url, headers={
+        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+        "User-Agent": "SpellingPractice/1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def github_diagnosis(repo):
+    # Works out why GitHub refused, so the message can say what to fix
+    try:
+        user_status, user = github_api_status("https://api.github.com/user")
+        if user_status == 401:
+            return ("GitHub doesn't accept the token. It may be mistyped, expired, or deleted. "
+                    "Make a new one and paste it into GITHUB_TOKEN.")
+        owner = f" (the token belongs to {user['login']})" if user else ""
+        repo_status, info = github_api_status(f"https://api.github.com/repos/{repo}")
+        if repo_status == 404:
+            return (f"The token can't see the repo \"{repo}\"{owner}. Either the repo doesn't exist, "
+                    "or the token's Repository access doesn't include it. Edit the token on GitHub "
+                    "and pick that repo under \"Only select repositories\".")
+        if repo_status == 200 and info.get("size") == 0:
+            return (f"The repo \"{repo}\" is empty. On GitHub, open it and add a README "
+                    "(\"Add a README\" button), then try again.")
+        if repo_status == 200:
+            return (f"The token can see \"{repo}\"{owner} but can't write to it. Edit the token on GitHub "
+                    "and set Repository permissions → Contents to \"Read and write\".")
+    except Exception:
+        pass
+    return None
+
+
 def storage_error(action, error):
     settings = github_settings()
     if settings and isinstance(error, urllib.error.HTTPError) and error.code in (401, 403, 404):
         # GitHub answers 404 for a repo that doesn't exist and for one the token isn't allowed to see
         _, repo, branch, _ = settings
+        diagnosis = github_diagnosis(repo) or (
+            "Check that GITHUB_REPO is spelled exactly like the repo (owner/name), and that the token "
+            "has access to that repo with Contents set to Read and write.")
         st.error(f"Couldn't {action}: GitHub said {error.code} for the repo \"{repo}\""
-                 + (f" (branch \"{branch}\")" if branch else "") + ". Check that GITHUB_REPO is spelled "
-                 "exactly like the repo (owner/name), and that the token has access to that repo with "
-                 "Contents set to Read and write.")
+                 + (f" (branch \"{branch}\")" if branch else "") + ". " + diagnosis)
     else:
         st.error(f"Couldn't {action}: {error}. Check the GitHub settings in the app's secrets.")
 
