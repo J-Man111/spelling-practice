@@ -12,6 +12,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 from spellchecker import SpellChecker
 
+from homophones import SENTENCES, SOUND_ALIKES
+
 # Same folder practice.py uses, so lists are shared between the two apps
 LISTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lists")
 os.makedirs(LISTS_DIR, exist_ok=True)
@@ -127,10 +129,14 @@ def fetch_mw_definition(word, key, dictionary):
     return ""
 
 
+def has_word(text, word):
+    # True if the word appears on its own (not inside a longer word), ignoring case
+    return re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text, re.IGNORECASE) is not None
+
+
 def good_example(text, word):
     # A usable example is a real sentence (4+ words) that contains the word itself
-    words = text.split()
-    return len(words) >= 4 and re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text, re.IGNORECASE)
+    return len(text.split()) >= 4 and has_word(text, word)
 
 
 def clean_html(text):
@@ -139,12 +145,13 @@ def clean_html(text):
 
 @st.cache_data(show_spinner=False)
 def fetch_example(word):
-    # Wiktionary's examples for each meaning, in order; returns the first good one
+    # Wiktionary's examples for each meaning, in order; returns the good ones
     request = urllib.request.Request(
         "https://en.wiktionary.org/api/rest_v1/page/definition/" + urllib.parse.quote(word),
         headers={"User-Agent": "SpellingPractice/1.0 (https://github.com/J-Man111/spelling-practice)"})
     with urllib.request.urlopen(request, timeout=5) as response:
         entries = json.load(response).get("en", [])
+    examples = []
     for entry in entries:
         for item in entry.get("definitions", []):
             for example in item.get("examples", []):
@@ -153,8 +160,8 @@ def fetch_example(word):
                     continue
                 text = clean_html(example)
                 if good_example(text, word):
-                    return text
-    return ""
+                    examples.append(text)
+    return examples
 
 
 @st.cache_data(show_spinner=False)
@@ -181,29 +188,37 @@ def fetch_mw_example(word, key, dictionary):
         # Only entries for this exact word, not for other words that contain it
         if isinstance(entry, dict) and entry.get("hwi", {}).get("hw", "").replace("*", "").lower() == word.lower():
             search(entry.get("def", []))
-    for example in found:
-        text = " ".join(re.sub(r"\{[^}]*\}", "", example).split())
-        if good_example(text, word):
-            return text
-    return ""
+    texts = [" ".join(re.sub(r"\{[^}]*\}", "", example).split()) for example in found]
+    return [text for text in texts if good_example(text, word)]
 
 
-def look_up_example(word):
-    # Tries Merriam-Webster first if a key is set up (it has fewer examples), then Wiktionary.
-    # Returns "" if no example sentence is found or the sites can't be reached.
+def look_up_example(word, avoid=()):
+    # Two sentences that show which word is meant. Common sound-alike words have sentences written
+    # for them; other words get the first two dictionary examples (Merriam-Webster first if a key is
+    # set up, then Wiktionary) that don't use any word in avoid, such as the word's sound-alike.
+    # Returns "" if nothing is found or the sites can't be reached.
+    key = word.lower().replace("’", "'")
+    if key in SENTENCES:
+        return SENTENCES[key]
+    avoid = list(avoid) + SOUND_ALIKES.get(key, [])
     mw_key = get_secret("MW_API_KEY")
     lookups = [lambda w: fetch_example(w)]
     if mw_key:
         lookups.insert(0, lambda w: fetch_mw_example(w, mw_key, get_secret("MW_DICTIONARY", "collegiate")))
+    chosen = []
     for lookup in lookups:
         for attempt in dict.fromkeys((word, word.lower())):
             try:
-                example = lookup(attempt)
+                examples = lookup(attempt)
             except Exception:
-                example = ""
-            if example:
-                return example
-    return ""
+                examples = []
+            for text in examples:
+                if text not in chosen and not any(has_word(text, other) for other in avoid if other):
+                    chosen.append(text)
+                if len(chosen) == 2:
+                    # Dictionary examples often start lowercase or skip the final period
+                    return " ".join(t[0].upper() + t[1:] + ("" if t[-1] in ".!?" else ".") for t in chosen)
+    return " ".join(t[0].upper() + t[1:] + ("" if t[-1] in ".!?" else ".") for t in chosen)
 
 
 def get_secret(name, default=""):
@@ -496,6 +511,39 @@ def look_up_missing_sentences():
     state.notice = f"Filled in {found} example sentences. Check them before saving."
     if not_found:
         state.notice += " No example sentence found for: " + ", ".join(not_found) + "."
+
+
+def add_sound_alikes():
+    # Adds two words that sound alike as spelling words, each with sentences that show which one is meant.
+    # A word already in the list keeps its place and only gets a sentence if it doesn't have one.
+    words = [" ".join(state.get(k, "").split()) for k in ("alike_1", "alike_2")]
+    if not all(words):
+        state.notice = "Type both sound-alike words first."
+        return
+    if words[0].lower() == words[1].lower():
+        state.notice = "The two sound-alike words need to be spelled differently."
+        return
+    problems = [f"{w}: {p}" for w in words if (p := check_entry(w))]
+    if problems:
+        state.notice = " ".join(problems)
+        return
+    rows = {" ".join(state.get(f"w{i}", "").split()).lower(): i for i in state.spelling_ids}
+    not_found = []
+    for word, other in (words, words[::-1]):
+        row = rows.get(word.lower())
+        if row is not None and state.get(f"s{row}", "").strip():
+            continue
+        sentence = look_up_example(word, avoid=[other])
+        if not sentence:
+            not_found.append(word)
+        if row is None:
+            state.spelling_ids.append(new_row(word, sentence=sentence))
+        else:
+            state[f"s{row}"] = sentence
+    state.notice = f"Added {words[0]} and {words[1]}. Check the sentences before saving."
+    if not_found:
+        state.notice += " No sentence found for: " + ", ".join(not_found) + ". Type one in its box."
+    state.alike_1 = state.alike_2 = ""
 
 
 def editor_pairs(ids, field="d"):
@@ -792,6 +840,14 @@ elif state.screen in ("review", "view"):
     add_spelling_col.button("+ Add spelling word", on_click=add_row, args=(False,))
     with sentences_col:
         st.button("Look up missing sentences", on_click=look_up_missing_sentences)
+
+    st.markdown("**Add sound-alike words**")
+    st.caption("Type two words that sound the same, like weather and whether. Both are added as "
+               "spelling words, each with two sentences that show which one is meant.")
+    first_col, second_col, alike_col = st.columns([3, 3, 2], vertical_alignment="bottom")
+    first_col.text_input("First word", key="alike_1", placeholder="weather")
+    second_col.text_input("Second word", key="alike_2", placeholder="whether")
+    alike_col.button("Add both", on_click=add_sound_alikes, use_container_width=True)
 
     st.markdown("**Vocabulary words** (definition test only)")
     for i in state.vocab_ids:
