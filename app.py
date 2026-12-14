@@ -348,7 +348,7 @@ def saved_sentences():
 def save_sentences_for_all_lists(new):
     # Adds typed sentences to homophones.py so they're used for those words in every list. Like the
     # lists, the file is saved to the GitHub repo in GITHUB_REPO when that's set up (the app's own copy
-    # is wiped whenever it restarts); otherwise the file on this computer is changed.
+    # is wiped whenever it restarts), at the top of the repo; otherwise the file on this computer is changed.
     if not new:
         return
     if github_settings():
@@ -356,18 +356,20 @@ def save_sentences_for_all_lists(new):
             text, sha = github_homophones()
         except urllib.error.HTTPError as e:
             # A 404 can mean the token can't see the repo (explained by storage_error_message), or that
-            # the repo is fine but homophones.py isn't in it
+            # the repo is fine but has no homophones.py yet, as when the lists are kept in their own repo.
+            # In that case it's made there, starting from the app's own copy.
             repo = github_settings()[1]
-            if e.code == 404 and github_api_status(f"https://api.github.com/repos/{repo}")[0] == 200:
-                raise FileNotFoundError(
-                    f"there's no homophones.py at the top of the repo \"{repo}\". GITHUB_REPO needs to be "
-                    "the repo the app's code is in, with homophones.py pushed to it") from e
-            raise
+            if e.code != 404 or github_api_status(f"https://api.github.com/repos/{repo}")[0] != 200:
+                raise
+            with open(HOMOPHONES_FILE, encoding="utf-8") as f:
+                text, sha = f.read(), None
         updated = with_added_sentences(text, new)
-        if updated != text:
-            github_request("PUT", "homophones.py", {
-                "message": "Add sentences for " + ", ".join(sorted(new)),
-                "content": base64.b64encode(updated.encode("utf-8")).decode(), "sha": sha}, in_folder=False)
+        if updated != text or sha is None:
+            body = {"message": "Add sentences for " + ", ".join(sorted(new)),
+                    "content": base64.b64encode(updated.encode("utf-8")).decode()}
+            if sha:  # GitHub needs the current version's id to replace the file, and none to make a new one
+                body["sha"] = sha
+            github_request("PUT", "homophones.py", body, in_folder=False)
         github_saved_sentences.clear()
     else:
         with open(HOMOPHONES_FILE, encoding="utf-8") as f:
