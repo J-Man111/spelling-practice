@@ -135,10 +135,11 @@ def fetch_mw_definition(word, key, dictionary):
 
 
 def built_in_sentences(word):
-    # Two sentences, written for common sound-alike words, that make clear which word is meant.
-    # Dictionary examples aren't used: they rarely show which sound-alike word is wanted.
-    # Returns "" for words that aren't in the built-in set.
-    return SENTENCES.get(word.lower().replace("’", "'"), "")
+    # Sentences from homophones.py that make clear which word is meant: ones written for common
+    # sound-alike words, and ones typed into saved lists. Dictionary examples aren't used: they rarely
+    # show which sound-alike word is wanted. Returns "" for words that have none.
+    key = word.lower().replace("’", "'")
+    return saved_sentences().get(key) or SENTENCES.get(key, "")
 
 
 def get_secret(name, default=""):
@@ -178,9 +179,12 @@ def github_settings():
     return None
 
 
-def github_request(method, path, body=None):
-    # Calls GitHub's contents API for a file or folder in the lists repo; returns the parsed reply
+def github_request(method, path, body=None, in_folder=True):
+    # Calls GitHub's contents API for a file or folder in the lists repo; returns the parsed reply.
+    # With in_folder=False the path is from the top of the repo instead of the lists folder.
     token, repo, branch, folder = github_settings()
+    if not in_folder:
+        folder, path = path, ""
     url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(folder + '/' + path if path else folder)}"
     if branch and method == "GET":
         url += "?ref=" + urllib.parse.quote(branch)
@@ -284,7 +288,7 @@ def github_diagnosis(repo):
     return None
 
 
-def storage_error(action, error):
+def storage_error_message(action, error):
     settings = github_settings()
     if settings and isinstance(error, urllib.error.HTTPError) and error.code in (401, 403, 404):
         # GitHub answers 404 for a repo that doesn't exist and for one the token isn't allowed to see
@@ -292,53 +296,79 @@ def storage_error(action, error):
         diagnosis = github_diagnosis(repo) or (
             "Check that GITHUB_REPO is spelled exactly like the repo (owner/name), and that the token "
             "has access to that repo with Contents set to Read and write.")
-        st.error(f"Couldn't {action}: GitHub said {error.code} for the repo \"{repo}\""
-                 + (f" (branch \"{branch}\")" if branch else "") + ". " + diagnosis)
-    else:
-        st.error(f"Couldn't {action}: {error}. Check the GitHub settings in the app's secrets.")
+        return (f"Couldn't {action}: GitHub said {error.code} for the repo \"{repo}\""
+                + (f" (branch \"{branch}\")" if branch else "") + ". " + diagnosis)
+    return f"Couldn't {action}: {error}. Check the GitHub settings in the app's secrets."
+
+
+def storage_error(action, error):
+    st.error(storage_error_message(action, error))
 
 
 def with_added_sentences(text, new):
-    # Returns homophones.py's text with the new {word: sentence} entries put into its ADDED section.
-    # The section is read with literal_eval, which only reads plain values and never runs code.
+    # Returns homophones.py's text with the new {word: sentence} entries put into its ADDED section
     start, end = text.index(ADDED_START) + len(ADDED_START), text.index(ADDED_END)
-    added = ast.literal_eval(text[start:end].strip().removeprefix("ADDED =").strip())
+    added = added_section(text)
     added.update(new)
     block = "\nADDED = {\n" + "".join(f"    {w!r}: {s!r},\n" for w, s in sorted(added.items())) + "}\n"
     return text[:start] + block + text[end:]
 
 
-def code_repo_request(method, body=None):
-    # Reads or replaces homophones.py in the app's own GitHub repo (not the lists folder)
-    repo = get_secret("CODE_REPO", "J-Man111/spelling-practice")
-    branch = get_secret("CODE_BRANCH")
-    url = f"https://api.github.com/repos/{repo}/contents/homophones.py"
-    if branch and method == "GET":
-        url += "?ref=" + urllib.parse.quote(branch)
-    if branch and body is not None:
-        body["branch"] = branch
-    request = urllib.request.Request(
-        url, method=method, data=json.dumps(body).encode() if body is not None else None,
-        headers={"Authorization": "Bearer " + get_secret("GITHUB_TOKEN"), "Accept": "application/vnd.github+json",
-                 "User-Agent": "SpellingPractice/1.0"})
-    with urllib.request.urlopen(request, timeout=10) as response:
-        return json.load(response)
+def added_section(text):
+    # The {word: sentence} entries in homophones.py's ADDED section. literal_eval only reads plain
+    # values and never runs code.
+    start, end = text.index(ADDED_START) + len(ADDED_START), text.index(ADDED_END)
+    return ast.literal_eval(text[start:end].strip().removeprefix("ADDED =").strip())
+
+
+def github_homophones():
+    # Returns (text, sha) of homophones.py in the lists repo, like a saved list (see github_file)
+    reply = github_request("GET", "homophones.py", in_folder=False)
+    return base64.b64decode(reply["content"]).decode("utf-8"), reply["sha"]
+
+
+@st.cache_data(show_spinner=False, ttl=300)
+def github_saved_sentences():
+    # Kept for a few minutes so the test doesn't ask GitHub again for every word; cleared after a save.
+    # Errors are raised rather than returned, so a failed read isn't kept.
+    return added_section(github_homophones()[0])
+
+
+def saved_sentences():
+    # Sentences typed into saved lists. Like the lists themselves, they're read from GitHub when lists
+    # are kept there, so they're used right away; otherwise they come from homophones.py on this computer.
+    if github_settings():
+        try:
+            return github_saved_sentences()
+        except Exception:
+            pass  # GitHub can't be reached: fall back to the app's own copy of homophones.py
+    return {}
 
 
 def save_sentences_for_all_lists(new):
-    # Adds typed sentences to homophones.py so they're used for those words in every list. Online
-    # (when lists are kept on GitHub) the file in the GitHub repo is changed, since the app's own copy
-    # is wiped whenever it restarts; otherwise the file on this computer is changed.
+    # Adds typed sentences to homophones.py so they're used for those words in every list. Like the
+    # lists, the file is saved to the GitHub repo in GITHUB_REPO when that's set up (the app's own copy
+    # is wiped whenever it restarts); otherwise the file on this computer is changed.
     if not new:
         return
     if github_settings():
-        reply = code_repo_request("GET")
-        text = base64.b64decode(reply["content"]).decode("utf-8")
+        try:
+            text, sha = github_homophones()
+        except urllib.error.HTTPError as e:
+            # A 404 can mean the token can't see the repo (explained by storage_error_message), or that
+            # the repo is fine but homophones.py isn't in it
+            repo = github_settings()[1]
+            if e.code == 404 and github_api_status(f"https://api.github.com/repos/{repo}")[0] == 200:
+                raise FileNotFoundError(
+                    f"there's no homophones.py at the top of the repo \"{repo}\". GITHUB_REPO needs to be "
+                    "the repo the app's code is in, with homophones.py pushed to it") from e
+            raise
         updated = with_added_sentences(text, new)
         if updated != text:
-            code_repo_request("PUT", {
+            github_request("PUT", "homophones.py", {
                 "message": "Add sentences for " + ", ".join(sorted(new)),
-                "content": base64.b64encode(updated.encode("utf-8")).decode(), "sha": reply["sha"]})
+                "content": base64.b64encode(updated.encode("utf-8")).decode(), "sha": sha}, in_folder=False)
+        github_saved_sentences.clear()
     else:
         with open(HOMOPHONES_FILE, encoding="utf-8") as f:
             text = f.read()
@@ -346,8 +376,7 @@ def save_sentences_for_all_lists(new):
         if updated != text:
             with open(HOMOPHONES_FILE, "w", encoding="utf-8") as f:
                 f.write(updated)
-    # Use them right away too, without waiting for the app to reload homophones.py
-    SENTENCES.update(new)
+        SENTENCES.update(new)
 
 
 def load_list(name):
@@ -887,9 +916,8 @@ elif state.screen in ("review", "view"):
                     save_sentences_for_all_lists(typed)
                 except Exception as e:
                     # The list itself is saved; only sharing the sentences with other lists failed
-                    state.notice = (f"The list was saved, but its sentences couldn't be added to homophones.py "
-                                    f"for other lists to use: {e}. On GitHub, the token needs Contents set to "
-                                    f"\"Read and write\" for the app's own repo.")
+                    state.notice = (storage_error_message("add the sentences to homophones.py", e)
+                                    + " The list itself was saved.")
                     if viewing:
                         show_notice()
             if saved and viewing:
