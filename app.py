@@ -863,9 +863,15 @@ elif state.screen == "practice":
         st.write("Type the word that matches this definition:")
         st.info(clue)
     else:
-        if state.sentences.get(word):
-            # Tells apart words that sound alike, like weather and whether
-            st.info(hide_word(state.sentences[word], word))
+        # A sentence tells apart words that sound alike, like weather and whether. Words without a
+        # saved sentence get one from the dictionary, looked up once per word so reruns stay quick.
+        found = state.setdefault("found_examples", {})
+        if not state.sentences.get(word) and word not in found:
+            with st.spinner("Finding an example sentence..."):
+                found[word] = look_up_example(word)
+        sentence = state.sentences.get(word) or found.get(word)
+        if sentence:
+            st.info(hide_word(sentence, word))
         st.write("Press Enter with no answer to hear the word again.")
     with st.form("answer_form", clear_on_submit=True):
         answer = st.text_input("Your answer", autocomplete="off")
