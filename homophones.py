@@ -306,10 +306,5 @@ SETS = [
      "ad": ("I saw an ad for a new toy on TV.", "The store put an ad in the newspaper.")},
 ]
 
-# word -> its two sentences as one piece of text, and word -> the other words in its set
-SENTENCES = {}
-SOUND_ALIKES = {}
-for group in SETS:
-    for word, (first, second) in group.items():
-        SENTENCES[word] = first + " " + second
-        SOUND_ALIKES[word] = [w for w in group if w != word]
+# word -> its two sentences as one piece of text
+SENTENCES = {word: first + " " + second for group in SETS for word, (first, second) in group.items()}
