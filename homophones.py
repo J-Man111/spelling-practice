@@ -306,5 +306,14 @@ SETS = [
      "ad": ("I saw an ad for a new toy on TV.", "The store put an ad in the newspaper.")},
 ]
 
-# word -> its two sentences as one piece of text
+# Sentences typed into lists in the app. When a list is saved, the app adds them here by itself,
+# and they're used for that word in every list. They replace the built-in sentences for the same word.
+# The app rewrites everything between the two marker lines, so keep the markers as they are.
+# --- added from the app: start ---
+ADDED = {
+}
+# --- added from the app: end ---
+
+# word -> its sentences as one piece of text
 SENTENCES = {word: first + " " + second for group in SETS for word, (first, second) in group.items()}
+SENTENCES.update(ADDED)

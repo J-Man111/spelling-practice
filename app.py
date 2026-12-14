@@ -1,3 +1,4 @@
+import ast
 import base64
 import html
 import json
@@ -13,6 +14,10 @@ import streamlit.components.v1 as components
 from spellchecker import SpellChecker
 
 from homophones import SENTENCES
+
+HOMOPHONES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "homophones.py")
+ADDED_START = "# --- added from the app: start ---"
+ADDED_END = "# --- added from the app: end ---"
 
 # Same folder practice.py uses, so lists are shared between the two apps
 LISTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lists")
@@ -291,6 +296,58 @@ def storage_error(action, error):
                  + (f" (branch \"{branch}\")" if branch else "") + ". " + diagnosis)
     else:
         st.error(f"Couldn't {action}: {error}. Check the GitHub settings in the app's secrets.")
+
+
+def with_added_sentences(text, new):
+    # Returns homophones.py's text with the new {word: sentence} entries put into its ADDED section.
+    # The section is read with literal_eval, which only reads plain values and never runs code.
+    start, end = text.index(ADDED_START) + len(ADDED_START), text.index(ADDED_END)
+    added = ast.literal_eval(text[start:end].strip().removeprefix("ADDED =").strip())
+    added.update(new)
+    block = "\nADDED = {\n" + "".join(f"    {w!r}: {s!r},\n" for w, s in sorted(added.items())) + "}\n"
+    return text[:start] + block + text[end:]
+
+
+def code_repo_request(method, body=None):
+    # Reads or replaces homophones.py in the app's own GitHub repo (not the lists folder)
+    repo = get_secret("CODE_REPO", "J-Man111/spelling-practice")
+    branch = get_secret("CODE_BRANCH")
+    url = f"https://api.github.com/repos/{repo}/contents/homophones.py"
+    if branch and method == "GET":
+        url += "?ref=" + urllib.parse.quote(branch)
+    if branch and body is not None:
+        body["branch"] = branch
+    request = urllib.request.Request(
+        url, method=method, data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": "Bearer " + get_secret("GITHUB_TOKEN"), "Accept": "application/vnd.github+json",
+                 "User-Agent": "SpellingPractice/1.0"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def save_sentences_for_all_lists(new):
+    # Adds typed sentences to homophones.py so they're used for those words in every list. Online
+    # (when lists are kept on GitHub) the file in the GitHub repo is changed, since the app's own copy
+    # is wiped whenever it restarts; otherwise the file on this computer is changed.
+    if not new:
+        return
+    if github_settings():
+        reply = code_repo_request("GET")
+        text = base64.b64decode(reply["content"]).decode("utf-8")
+        updated = with_added_sentences(text, new)
+        if updated != text:
+            code_repo_request("PUT", {
+                "message": "Add sentences for " + ", ".join(sorted(new)),
+                "content": base64.b64encode(updated.encode("utf-8")).decode(), "sha": reply["sha"]})
+    else:
+        with open(HOMOPHONES_FILE, encoding="utf-8") as f:
+            text = f.read()
+        updated = with_added_sentences(text, new)
+        if updated != text:
+            with open(HOMOPHONES_FILE, "w", encoding="utf-8") as f:
+                f.write(updated)
+    # Use them right away too, without waiting for the app to reload homophones.py
+    SENTENCES.update(new)
 
 
 def load_list(name):
@@ -822,6 +879,19 @@ elif state.screen in ("review", "view"):
                 except Exception as e:
                     storage_error(f"save {name}", e)
                     saved = False
+            if saved and save:
+                # Typed sentences (ones that aren't already the built-in ones) are used in every list from now on
+                typed = {w.lower().replace("’", "'"): s for w, s in state.sentences.items()
+                         if w in state.spelling_words and s != built_in_sentences(w)}
+                try:
+                    save_sentences_for_all_lists(typed)
+                except Exception as e:
+                    # The list itself is saved; only sharing the sentences with other lists failed
+                    state.notice = (f"The list was saved, but its sentences couldn't be added to homophones.py "
+                                    f"for other lists to use: {e}. On GitHub, the token needs Contents set to "
+                                    f"\"Read and write\" for the app's own repo.")
+                    if viewing:
+                        show_notice()
             if saved and viewing:
                 st.success(f"Saved {len(state.spelling_words)} spelling words and "
                            f"{len(state.vocab_words)} vocabulary words to {name}.")
@@ -831,6 +901,7 @@ elif state.screen in ("review", "view"):
 elif state.screen == "practice":
     word = state.test_words[state.current]
     st.subheader(f"Word {state.current + 1} of {len(state.test_words)}")
+    show_notice()
 
     if state.mode == "definition":
         # Hide the word itself if the definition happens to use it
