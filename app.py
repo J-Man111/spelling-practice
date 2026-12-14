@@ -19,6 +19,9 @@ os.makedirs(LISTS_DIR, exist_ok=True)
 # In a list file, words after this line are vocabulary words
 VOCAB_HEADER = "[Vocabulary]"
 
+# Lists with example sentences start with this line; its "word<tab>sentence" lines are spelling words
+SPELLING_HEADER = "[Spelling]"
+
 
 @st.cache_resource
 def get_spellchecker():
@@ -121,6 +124,85 @@ def fetch_mw_definition(word, key, dictionary):
     for entry in entries:
         if isinstance(entry, dict) and entry.get("shortdef"):
             return entry["shortdef"][0]
+    return ""
+
+
+def good_example(text, word):
+    # A usable example is a real sentence (4+ words) that contains the word itself
+    words = text.split()
+    return len(words) >= 4 and re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text, re.IGNORECASE)
+
+
+def clean_html(text):
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", "", text)).split())
+
+
+@st.cache_data(show_spinner=False)
+def fetch_example(word):
+    # Wiktionary's examples for each meaning, in order; returns the first good one
+    request = urllib.request.Request(
+        "https://en.wiktionary.org/api/rest_v1/page/definition/" + urllib.parse.quote(word),
+        headers={"User-Agent": "SpellingPractice/1.0 (https://github.com/J-Man111/spelling-practice)"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        entries = json.load(response).get("en", [])
+    for entry in entries:
+        for item in entry.get("definitions", []):
+            for example in item.get("examples", []):
+                # Skip examples that are only a phrase with links, like "weather side, weather helm"
+                if "mw:WikiLink" in example:
+                    continue
+                text = clean_html(example)
+                if good_example(text, word):
+                    return text
+    return ""
+
+
+@st.cache_data(show_spinner=False)
+def fetch_mw_example(word, key, dictionary):
+    # Merriam-Webster puts example sentences in "vis" parts of each definition, marked up like {wi}word{/wi}
+    url = (f"https://www.dictionaryapi.com/api/v3/references/{dictionary}/json/"
+           f"{urllib.parse.quote(word)}?key={urllib.parse.quote(key)}")
+    with urllib.request.urlopen(url, timeout=5) as response:
+        entries = json.load(response)
+    found = []
+
+    def search(node):
+        if isinstance(node, list):
+            if len(node) == 2 and node[0] == "vis" and isinstance(node[1], list):
+                found.extend(v.get("t", "") for v in node[1] if isinstance(v, dict))
+            else:
+                for child in node:
+                    search(child)
+        elif isinstance(node, dict):
+            for child in node.values():
+                search(child)
+
+    for entry in entries:
+        # Only entries for this exact word, not for other words that contain it
+        if isinstance(entry, dict) and entry.get("hwi", {}).get("hw", "").replace("*", "").lower() == word.lower():
+            search(entry.get("def", []))
+    for example in found:
+        text = " ".join(re.sub(r"\{[^}]*\}", "", example).split())
+        if good_example(text, word):
+            return text
+    return ""
+
+
+def look_up_example(word):
+    # Tries Merriam-Webster first if a key is set up (it has fewer examples), then Wiktionary.
+    # Returns "" if no example sentence is found or the sites can't be reached.
+    mw_key = get_secret("MW_API_KEY")
+    lookups = [lambda w: fetch_example(w)]
+    if mw_key:
+        lookups.insert(0, lambda w: fetch_mw_example(w, mw_key, get_secret("MW_DICTIONARY", "collegiate")))
+    for lookup in lookups:
+        for attempt in dict.fromkeys((word, word.lower())):
+            try:
+                example = lookup(attempt)
+            except Exception:
+                example = ""
+            if example:
+                return example
     return ""
 
 
@@ -282,29 +364,41 @@ def storage_error(action, error):
 
 
 def load_list(name):
-    # Spelling words come first, then the [Vocabulary] line, then "word<tab>definition" lines
-    spelling_words, vocab_words, definitions = [], [], {}
-    in_vocab = False
+    # Spelling words come first (as "word<tab>sentence" lines after a [Spelling] line, if any have
+    # sentences), then the [Vocabulary] line, then "word<tab>definition" lines
+    spelling_words, vocab_words, definitions, sentences = [], [], {}, {}
+    in_vocab = has_spelling_header = False
     for line in read_list_text(name).splitlines():
+        if line.strip() == SPELLING_HEADER:
+            has_spelling_header = True
+            continue
         if line.strip() == VOCAB_HEADER:
             in_vocab = True
             continue
-        word, _, definition = line.strip().partition("\t")
-        word, definition = word.strip(), definition.strip()
+        word, _, extra = line.strip().partition("\t")
+        word, extra = word.strip(), extra.strip()
         if not word:
             continue
+        if not in_vocab and has_spelling_header:
+            spelling_words.append(word)
+            if extra:
+                sentences[word] = extra
         # Older lists kept definitions next to spelling words; treat those as vocabulary words
-        if in_vocab or definition:
+        elif in_vocab or extra:
             vocab_words.append(word)
-            if definition:
-                definitions[word] = definition
+            if extra:
+                definitions[word] = extra
         else:
             spelling_words.append(word)
-    return spelling_words, vocab_words, definitions
+    return spelling_words, vocab_words, definitions, sentences
 
 
-def save_list(name, spelling_words, vocab_words, definitions):
-    lines = list(spelling_words)
+def save_list(name, spelling_words, vocab_words, definitions, sentences):
+    if any(sentences.get(w) for w in spelling_words):
+        lines = [SPELLING_HEADER] + [f"{w}\t{sentences.get(w, '')}".rstrip("\t") for w in spelling_words]
+    else:
+        # Without sentences, keep the plain one-word-per-line format
+        lines = list(spelling_words)
     if vocab_words:
         lines.append(VOCAB_HEADER)
         lines += [f"{word}\t{definitions.get(word, '')}" for word in vocab_words]
@@ -316,6 +410,7 @@ state.setdefault("screen", "home")
 state.setdefault("spelling_words", [])
 state.setdefault("vocab_words", [])
 state.setdefault("definitions", {})
+state.setdefault("sentences", {})
 state.setdefault("word_count", 0)
 state.setdefault("mode", "spelling")
 state.setdefault("test_words", [])
@@ -338,16 +433,17 @@ def forget_table_edits():
     state.editor_ready = False
 
 
-def new_row(word="", definition=""):
+def new_row(word="", definition="", sentence=""):
     # Each row gets an id that's never reused, so its text boxes keep their own values
     state.next_id = state.get("next_id", 0) + 1
     state[f"w{state.next_id}"] = word
     state[f"d{state.next_id}"] = definition
+    state[f"s{state.next_id}"] = sentence
     return state.next_id
 
 
 def setup_editor():
-    state.spelling_ids = [new_row(w) for w in state.spelling_words]
+    state.spelling_ids = [new_row(w, sentence=state.sentences.get(w, "")) for w in state.spelling_words]
     state.vocab_ids = [new_row(w, state.definitions.get(w, "")) for w in state.vocab_words]
     state.list_name_input = state.list_name
     state.editor_ready = True
@@ -386,10 +482,32 @@ def look_up_missing():
         state.notice += " No definition found for: " + ", ".join(not_found) + "."
 
 
-def editor_pairs(ids):
-    # The (word, definition) pairs currently typed into the editor, skipping blank rows
-    pairs = [(" ".join(state.get(f"w{i}", "").split()), state.get(f"d{i}", "").strip()) for i in ids]
+def look_up_missing_sentences():
+    found, not_found = 0, []
+    for i in state.spelling_ids:
+        word = " ".join(state.get(f"w{i}", "").split())
+        if word and not state.get(f"s{i}", "").strip():
+            example = look_up_example(word)
+            if example:
+                state[f"s{i}"] = example
+                found += 1
+            else:
+                not_found.append(word)
+    state.notice = f"Filled in {found} example sentences. Check them before saving."
+    if not_found:
+        state.notice += " No example sentence found for: " + ", ".join(not_found) + "."
+
+
+def editor_pairs(ids, field="d"):
+    # The (word, definition) pairs currently typed into the editor, skipping blank rows;
+    # with field="s", the (word, sentence) pairs instead
+    pairs = [(" ".join(state.get(f"w{i}", "").split()), " ".join(state.get(f"{field}{i}", "").split())) for i in ids]
     return [(w, d) for w, d in pairs if w]
+
+
+def hide_word(text, word):
+    # Blanks out the word wherever it appears on its own (not inside longer words), ignoring case
+    return re.sub(r"(?<!\w)" + re.escape(word) + r"(?!\w)", "_____", text, flags=re.IGNORECASE)
 
 
 # Shared browser-side speech code: the voice list only exists in the browser, so the chosen voice is
@@ -569,7 +687,7 @@ if state.screen == "home":
             st.rerun()
         if spelling or definition or view:
             try:
-                state.spelling_words, state.vocab_words, state.definitions = load_list(name)
+                state.spelling_words, state.vocab_words, state.definitions, state.sentences = load_list(name)
             except Exception as e:
                 storage_error(f"open {name}", e)
                 continue
@@ -595,6 +713,7 @@ elif state.screen == "count":
             state.spelling_words = []
             state.vocab_words = []
             state.definitions = {}
+            state.sentences = {}
             state.list_name = ""
             forget_table_edits()
             go("enter")
@@ -613,6 +732,12 @@ elif state.screen == "enter":
         word = " ".join(st.text_input("Word").split())
         is_vocab = st.checkbox("This is a vocabulary word")
         definition = st.text_input("Definition (vocabulary words only)").strip()
+        sentence = " ".join(st.text_input(
+            "Example sentence (spelling words only, optional)",
+            help="Shown during the spelling test, with the word blanked out, to tell apart words "
+                 "that sound alike. For example, for weather: The weather is very changeable. "
+                 "Leave it blank and use \"Look up missing sentences\" on the next screen to get one "
+                 "from the dictionary.").split())
         if st.form_submit_button("Add word", type="primary"):
             # Only accept dictionary words, so typos don't end up in the list
             problem = check_entry(word)
@@ -621,6 +746,9 @@ elif state.screen == "enter":
             elif definition and not is_vocab:
                 st.error("Only vocabulary words have definitions. Check \"This is a vocabulary word\" "
                          "or clear the definition.")
+            elif sentence and is_vocab:
+                st.error("Only spelling words have example sentences. Uncheck \"This is a vocabulary word\" "
+                         "or clear the sentence.")
             else:
                 if is_vocab:
                     state.vocab_words.append(word)
@@ -628,6 +756,8 @@ elif state.screen == "enter":
                         state.definitions[word] = definition
                 else:
                     state.spelling_words.append(word)
+                    if sentence:
+                        state.sentences[word] = sentence
                 go("enter" if entered + 1 < state.word_count else "review")
     if state.spelling_words:
         st.write("Spelling words so far: " + ", ".join(state.spelling_words))
@@ -648,13 +778,20 @@ elif state.screen in ("review", "view"):
     show_notice()
 
     st.markdown("**Spelling words** (spelling test only)")
+    st.caption("Add an example sentence to tell apart words that sound alike, like weather and whether. "
+               "It's shown during the test with the word blanked out.")
     for i in state.spelling_ids:
-        word_col, move_col, delete_col = st.columns([5, 2, 1], vertical_alignment="center")
+        word_col, sentence_col, move_col, delete_col = st.columns([3, 5, 2, 1], vertical_alignment="center")
         word_col.text_input("Word", key=f"w{i}", label_visibility="collapsed", placeholder="Word")
+        sentence_col.text_input("Sentence", key=f"s{i}", label_visibility="collapsed",
+                                placeholder="Example sentence (optional)")
         move_col.button("Move to vocab", key=f"move{i}", on_click=move_row, args=(i, True),
                         use_container_width=True)
         delete_col.button("✕", key=f"delete{i}", on_click=delete_row, args=(i,), help="Delete this word")
-    st.button("+ Add spelling word", on_click=add_row, args=(False,))
+    add_spelling_col, sentences_col = st.columns(2)
+    add_spelling_col.button("+ Add spelling word", on_click=add_row, args=(False,))
+    with sentences_col:
+        st.button("Look up missing sentences", on_click=look_up_missing_sentences)
 
     st.markdown("**Vocabulary words** (definition test only)")
     for i in state.vocab_ids:
@@ -685,6 +822,7 @@ elif state.screen in ("review", "view"):
         go("home")
 
     spelling_pairs = editor_pairs(state.spelling_ids)
+    sentence_pairs = editor_pairs(state.spelling_ids, "s")
     vocab_pairs = editor_pairs(state.vocab_ids)
     if save or skip:
         # Re-check every word, since edits could have added typos
@@ -701,10 +839,11 @@ elif state.screen in ("review", "view"):
             state.spelling_words = [w for w, _ in spelling_pairs]
             state.vocab_words = [w for w, _ in vocab_pairs]
             state.definitions = {w: d for w, d in vocab_pairs if d}
+            state.sentences = {w: s for w, s in sentence_pairs if s}
             saved = True
             if save:
                 try:
-                    save_list(name, state.spelling_words, state.vocab_words, state.definitions)
+                    save_list(name, state.spelling_words, state.vocab_words, state.definitions, state.sentences)
                 except Exception as e:
                     storage_error(f"save {name}", e)
                     saved = False
@@ -724,6 +863,9 @@ elif state.screen == "practice":
         st.write("Type the word that matches this definition:")
         st.info(clue)
     else:
+        if state.sentences.get(word):
+            # Tells apart words that sound alike, like weather and whether
+            st.info(hide_word(state.sentences[word], word))
         st.write("Press Enter with no answer to hear the word again.")
     with st.form("answer_form", clear_on_submit=True):
         answer = st.text_input("Your answer", autocomplete="off")
