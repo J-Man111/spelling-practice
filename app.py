@@ -180,11 +180,20 @@ SENTENCE_SCHEMA = {
 }
 
 
+@st.cache_resource
+def sentence_versions():
+    # How many times each list's sentences have been rewritten with "Write new sentences". It's part of
+    # claude_sentences' arguments, so a new number means a new request instead of the kept sentences.
+    # Shared by everyone using the app, so the next test anyone starts uses the new sentences.
+    return {}
+
+
 @st.cache_data(show_spinner=False)
-def claude_sentences(words):
+def claude_sentences(words, version=0):
     # Asks Claude for an example sentence for each spelling word in one request, so it sees the whole
-    # list (and which words in it sound alike). Kept for later tests of the same list; errors are raised
-    # rather than returned, so a failed request isn't kept and is tried again next time.
+    # list (and which words in it sound alike). Each request starts fresh, with nothing from earlier
+    # sentences. Kept for later tests of the same list (see sentence_versions for version); errors are
+    # raised rather than returned, so a failed request isn't kept and is tried again next time.
     key = get_secret("ANTHROPIC_API_KEY")
     client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
     response = client.messages.create(
@@ -209,18 +218,22 @@ def claude_sentences(words):
     return sentences
 
 
-def example_sentences(words):
+def example_sentences(words, rewrite=False):
     # Claude's sentence for each word; if Claude can't be reached, the built-in sentences for common
-    # sound-alike words are used instead, and the test starts with a note saying why
+    # sound-alike words are used instead, and state.notice says why. With rewrite, the kept sentences
+    # are set aside and Claude writes new ones.
+    key = tuple(words)
+    versions = sentence_versions()
+    if rewrite:
+        versions[key] = versions.get(key, 0) + 1
     try:
         with st.spinner("Claude is writing example sentences..."):
-            written = claude_sentences(tuple(words))
+            written = claude_sentences(key, versions.get(key, 0))
     except Exception as e:
         written = {}
-        state.notice = f"Claude couldn't write the example sentences: {e}. "
+        state.notice = f"Claude couldn't write the example sentences: {e}."
         if not get_secret("ANTHROPIC_API_KEY"):
-            state.notice += "Add ANTHROPIC_API_KEY to the app's secrets. "
-        state.notice += "Built-in sentences are shown for common sound-alike words only."
+            state.notice += " Add ANTHROPIC_API_KEY to the app's secrets."
     return {w: s for w in words if (s := written.get(w) or built_in_sentences(w))}
 
 
@@ -654,7 +667,10 @@ def start_practice(mode=None):
             go("view")
             return
         # Example sentences tell apart words that sound alike, like weather and whether
+        state.notice = None
         state.sentences = example_sentences(state.test_words)
+        if state.notice:
+            state.notice += " Built-in sentences are shown for common sound-alike words only."
     state.current = 0
     state.correct_count = 0
     state.mistakes = []
@@ -799,7 +815,23 @@ elif state.screen in ("review", "view"):
         move_col.button("Move to vocab", key=f"move{i}", on_click=move_row, args=(i, True),
                         use_container_width=True)
         delete_col.button("✕", key=f"delete{i}", on_click=delete_row, args=(i,), help="Delete this word")
-    st.button("+ Add spelling word", on_click=add_row, args=(False,))
+    add_spelling_col, rewrite_col = st.columns(2)
+    add_spelling_col.button("+ Add spelling word", on_click=add_row, args=(False,))
+    if viewing and rewrite_col.button(
+            "Write new sentences", help="Claude writes new example sentences for these spelling words, "
+                                        "starting fresh. They're used from the next spelling test on."):
+        words = [w for w, _ in editor_pairs(state.spelling_ids)]
+        if not words:
+            state.notice = "Add some spelling words first."
+        else:
+            state.notice = None
+            example_sentences(words, rewrite=True)
+            if state.notice:
+                state.notice += " The next spelling test will try again."
+            else:
+                state.notice = (f"Claude wrote new example sentences for {len(words)} spelling word"
+                                f"{'' if len(words) == 1 else 's'}. They're used from the next spelling test on.")
+        st.rerun()
 
     st.markdown("**Add sound-alike words**")
     st.caption("Type two words that sound the same, like weather and whether. Both are added as "
