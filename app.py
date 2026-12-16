@@ -675,6 +675,9 @@ def start_practice(mode=None):
         state.sentences = example_sentences(state.test_words)
         if state.notice:
             state.notice += " Built-in sentences are shown for common sound-alike words only."
+        # Shuffled only after the sentences are fetched: they're kept by the list's own order, so a
+        # new order each test doesn't mean asking Claude again
+        random.shuffle(state.test_words)
     state.current = 0
     state.correct_count = 0
     state.mistakes = []
