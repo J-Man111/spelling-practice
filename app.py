@@ -151,15 +151,16 @@ each word read aloud, sees your sentence with the word blanked out, and types th
 You get the whole spelling list. For every word, write one short sentence (two at most) that:
 - uses the word exactly once, spelled exactly as given (same letters, same capitals, no added \
 endings like -s or -ed), because that is the part that gets blanked out;
-- gives enough clues that, with the word blanked out, someone who knows what the word means could \
-work out which word goes in the blank from the sentence alone, without hearing it. The word should be \
-the only natural fit: "The _____ howled at the moon all night" works for wolf, but "I saw a _____ \
-today" doesn't, because many words fit. This matters most for words that sound like another word \
-(weather / whether, their / there / they're): the sound-alike must not fit the blank;
+- gives enough clues that, once the app blanks the word out, someone who knows what the word means \
+could work out which word goes in the blank from the sentence alone, without hearing it. The word \
+should be the only natural fit: for wolf, "The wolf howled at the moon all night" works, but "I saw \
+a wolf today" doesn't, because many words could replace wolf there. This matters most for words that \
+sound like another word (weather / whether, their / there / they're): the sound-alike must not fit;
 - never contains another word from the list that sounds the same, and never gives away the spelling \
 (no spelled-out letters, no hints about how it's written);
 - uses simple, everyday words a child of about 8 to 12 understands.
 
+Write the word itself in each sentence, never a blank or underscores: the app blanks it out by itself.
 Return every word from the list, spelled exactly as given."""
 
 SENTENCE_SCHEMA = {
@@ -212,6 +213,9 @@ def claude_sentences(words, version=0):
     for item in json.loads(text)["sentences"]:
         word = by_word.get(item["word"].strip().lower())
         sentence = " ".join(item["sentence"].split())
+        if word and hide_word(sentence, word) == sentence:
+            # A sentence written with a blank already in it gets the word put back into the blank
+            sentence = re.sub(r"_{2,}", lambda _: word, sentence, count=1)
         # Only keep sentences that really contain the word, so the blank is where the word goes
         if word and hide_word(sentence, word) != sentence:
             sentences[word] = sentence
@@ -829,8 +833,13 @@ elif state.screen in ("review", "view"):
             if state.notice:
                 state.notice += " The next spelling test will try again."
             else:
-                state.notice = (f"Claude wrote new example sentences for {len(words)} spelling word"
-                                f"{'' if len(words) == 1 else 's'}. They're used from the next spelling test on.")
+                # Count only the sentences that will really be shown
+                written = claude_sentences(tuple(words), sentence_versions()[tuple(words)])
+                missing = [w for w in words if w not in written]
+                state.notice = (f"Claude wrote new example sentences for {len(written)} of {len(words)} "
+                                "spelling words. They're used from the next spelling test on.")
+                if missing:
+                    state.notice += " No usable sentence for: " + ", ".join(missing) + "."
         st.rerun()
 
     st.markdown("**Add sound-alike words**")
