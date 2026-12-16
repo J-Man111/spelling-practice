@@ -185,12 +185,10 @@ def claude_sentences(words):
     # rather than returned, so a failed request isn't kept and is tried again next time.
     key = get_secret("ANTHROPIC_API_KEY")
     client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
-    response = client.beta.messages.create(
-        model="claude-opus-5-5",
+    response = client.messages.create(
+        # Haiku is the cheapest model, and writing simple sentences is an easy job for it
+        model="claude-haiku-5-5",
         max_tokens=16000,
-        # If the request is ever declined, the API retries it on another model by itself
-        betas=["server-side-fallback-2026-07-01"],
-        fallbacks="default",
         output_config={"effort": "low", "format": {"type": "json_schema", "schema": SENTENCE_SCHEMA}},
         system=SENTENCE_INSTRUCTIONS,
         messages=[{"role": "user", "content": "Spelling list:\n" + "\n".join(words)}],
