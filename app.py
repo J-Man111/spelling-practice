@@ -1,4 +1,3 @@
-import ast
 import base64
 import html
 import json
@@ -9,15 +8,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import anthropic
 import streamlit as st
 import streamlit.components.v1 as components
 from spellchecker import SpellChecker
 
 from homophones import SENTENCES
-
-HOMOPHONES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "homophones.py")
-ADDED_START = "# --- added from the app: start ---"
-ADDED_END = "# --- added from the app: end ---"
 
 # Same folder practice.py uses, so lists are shared between the two apps
 LISTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lists")
@@ -26,7 +22,8 @@ os.makedirs(LISTS_DIR, exist_ok=True)
 # In a list file, words after this line are vocabulary words
 VOCAB_HEADER = "[Vocabulary]"
 
-# Lists with example sentences start with this line; its "word<tab>sentence" lines are spelling words
+# Older lists with typed example sentences start with this line; its "word<tab>sentence" lines are
+# spelling words. Those sentences are no longer used: Claude writes them when a test starts.
 SPELLING_HEADER = "[Spelling]"
 
 
@@ -135,11 +132,9 @@ def fetch_mw_definition(word, key, dictionary):
 
 
 def built_in_sentences(word):
-    # Sentences from homophones.py that make clear which word is meant: ones written for common
-    # sound-alike words, and ones typed into saved lists. Dictionary examples aren't used: they rarely
-    # show which sound-alike word is wanted. Returns "" for words that have none.
-    key = word.lower().replace("’", "'")
-    return saved_sentences().get(key) or SENTENCES.get(key, "")
+    # Sentences from homophones.py written for common sound-alike words; only used when Claude can't
+    # be reached. Returns "" for words that have none.
+    return SENTENCES.get(word.lower().replace("’", "'"), "")
 
 
 def get_secret(name, default=""):
@@ -148,6 +143,85 @@ def get_secret(name, default=""):
         return st.secrets.get(name, default)
     except Exception:
         return default
+
+
+SENTENCE_INSTRUCTIONS = """You write example sentences for a child's spelling test. The child hears \
+each word read aloud, sees your sentence with the word blanked out, and types the spelling.
+
+You get the whole spelling list. For every word, write one short sentence (two at most) that:
+- uses the word exactly once, spelled exactly as given (same letters, same capitals, no added \
+endings like -s or -ed), because that is the part that gets blanked out;
+- makes clear from the sentence alone which word is meant, which matters most for words that sound \
+like another word (weather / whether, their / there / they're), so the meaning can't fit the \
+sound-alike;
+- never contains another word from the list that sounds the same, and never gives away the spelling \
+(no spelled-out letters, no hints about how it's written);
+- uses simple, everyday words a child of about 8 to 12 understands.
+
+Return every word from the list, spelled exactly as given."""
+
+SENTENCE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "sentences": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"word": {"type": "string"}, "sentence": {"type": "string"}},
+                "required": ["word", "sentence"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["sentences"],
+    "additionalProperties": False,
+}
+
+
+@st.cache_data(show_spinner=False)
+def claude_sentences(words):
+    # Asks Claude for an example sentence for each spelling word in one request, so it sees the whole
+    # list (and which words in it sound alike). Kept for later tests of the same list; errors are raised
+    # rather than returned, so a failed request isn't kept and is tried again next time.
+    key = get_secret("ANTHROPIC_API_KEY")
+    client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
+    response = client.beta.messages.create(
+        model="claude-opus-5-5",
+        max_tokens=16000,
+        # If the request is ever declined, the API retries it on another model by itself
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        output_config={"effort": "low", "format": {"type": "json_schema", "schema": SENTENCE_SCHEMA}},
+        system=SENTENCE_INSTRUCTIONS,
+        messages=[{"role": "user", "content": "Spelling list:\n" + "\n".join(words)}],
+    )
+    if response.stop_reason != "end_turn":
+        raise RuntimeError(f"Claude stopped early ({response.stop_reason})")
+    text = "".join(block.text for block in response.content if block.type == "text")
+    by_word = {w.lower(): w for w in words}
+    sentences = {}
+    for item in json.loads(text)["sentences"]:
+        word = by_word.get(item["word"].strip().lower())
+        sentence = " ".join(item["sentence"].split())
+        # Only keep sentences that really contain the word, so the blank is where the word goes
+        if word and hide_word(sentence, word) != sentence:
+            sentences[word] = sentence
+    return sentences
+
+
+def example_sentences(words):
+    # Claude's sentence for each word; if Claude can't be reached, the built-in sentences for common
+    # sound-alike words are used instead, and the test starts with a note saying why
+    try:
+        with st.spinner("Claude is writing example sentences..."):
+            written = claude_sentences(tuple(words))
+    except Exception as e:
+        written = {}
+        state.notice = f"Claude couldn't write the example sentences: {e}. "
+        if not get_secret("ANTHROPIC_API_KEY"):
+            state.notice += "Add ANTHROPIC_API_KEY to the app's secrets. "
+        state.notice += "Built-in sentences are shown for common sound-alike words only."
+    return {w: s for w in words if (s := written.get(w) or built_in_sentences(w))}
 
 
 def look_up_definition(word):
@@ -179,12 +253,9 @@ def github_settings():
     return None
 
 
-def github_request(method, path, body=None, in_folder=True):
-    # Calls GitHub's contents API for a file or folder in the lists repo; returns the parsed reply.
-    # With in_folder=False the path is from the top of the repo instead of the lists folder.
+def github_request(method, path, body=None):
+    # Calls GitHub's contents API for a file or folder in the lists folder; returns the parsed reply
     token, repo, branch, folder = github_settings()
-    if not in_folder:
-        folder, path = path, ""
     url = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(folder + '/' + path if path else folder)}"
     if branch and method == "GET":
         url += "?ref=" + urllib.parse.quote(branch)
@@ -305,86 +376,11 @@ def storage_error(action, error):
     st.error(storage_error_message(action, error))
 
 
-def with_added_sentences(text, new):
-    # Returns homophones.py's text with the new {word: sentence} entries put into its ADDED section
-    start, end = text.index(ADDED_START) + len(ADDED_START), text.index(ADDED_END)
-    added = added_section(text)
-    added.update(new)
-    block = "\nADDED = {\n" + "".join(f"    {w!r}: {s!r},\n" for w, s in sorted(added.items())) + "}\n"
-    return text[:start] + block + text[end:]
-
-
-def added_section(text):
-    # The {word: sentence} entries in homophones.py's ADDED section. literal_eval only reads plain
-    # values and never runs code.
-    start, end = text.index(ADDED_START) + len(ADDED_START), text.index(ADDED_END)
-    return ast.literal_eval(text[start:end].strip().removeprefix("ADDED =").strip())
-
-
-def github_homophones():
-    # Returns (text, sha) of homophones.py in the lists repo, like a saved list (see github_file)
-    reply = github_request("GET", "homophones.py", in_folder=False)
-    return base64.b64decode(reply["content"]).decode("utf-8"), reply["sha"]
-
-
-@st.cache_data(show_spinner=False, ttl=300)
-def github_saved_sentences():
-    # Kept for a few minutes so the test doesn't ask GitHub again for every word; cleared after a save.
-    # Errors are raised rather than returned, so a failed read isn't kept.
-    return added_section(github_homophones()[0])
-
-
-def saved_sentences():
-    # Sentences typed into saved lists. Like the lists themselves, they're read from GitHub when lists
-    # are kept there, so they're used right away; otherwise they come from homophones.py on this computer.
-    if github_settings():
-        try:
-            return github_saved_sentences()
-        except Exception:
-            pass  # GitHub can't be reached: fall back to the app's own copy of homophones.py
-    return {}
-
-
-def save_sentences_for_all_lists(new):
-    # Adds typed sentences to homophones.py so they're used for those words in every list. Like the
-    # lists, the file is saved to the GitHub repo in GITHUB_REPO when that's set up (the app's own copy
-    # is wiped whenever it restarts), at the top of the repo; otherwise the file on this computer is changed.
-    if not new:
-        return
-    if github_settings():
-        try:
-            text, sha = github_homophones()
-        except urllib.error.HTTPError as e:
-            # A 404 can mean the token can't see the repo (explained by storage_error_message), or that
-            # the repo is fine but has no homophones.py yet, as when the lists are kept in their own repo.
-            # In that case it's made there, starting from the app's own copy.
-            repo = github_settings()[1]
-            if e.code != 404 or github_api_status(f"https://api.github.com/repos/{repo}")[0] != 200:
-                raise
-            with open(HOMOPHONES_FILE, encoding="utf-8") as f:
-                text, sha = f.read(), None
-        updated = with_added_sentences(text, new)
-        if updated != text or sha is None:
-            body = {"message": "Add sentences for " + ", ".join(sorted(new)),
-                    "content": base64.b64encode(updated.encode("utf-8")).decode()}
-            if sha:  # GitHub needs the current version's id to replace the file, and none to make a new one
-                body["sha"] = sha
-            github_request("PUT", "homophones.py", body, in_folder=False)
-        github_saved_sentences.clear()
-    else:
-        with open(HOMOPHONES_FILE, encoding="utf-8") as f:
-            text = f.read()
-        updated = with_added_sentences(text, new)
-        if updated != text:
-            with open(HOMOPHONES_FILE, "w", encoding="utf-8") as f:
-                f.write(updated)
-        SENTENCES.update(new)
-
-
 def load_list(name):
-    # Spelling words come first (as "word<tab>sentence" lines after a [Spelling] line, if any have
-    # sentences), then the [Vocabulary] line, then "word<tab>definition" lines
-    spelling_words, vocab_words, definitions, sentences = [], [], {}, {}
+    # Spelling words come first, then the [Vocabulary] line, then "word<tab>definition" lines. Older
+    # lists may start with a [Spelling] line and have typed sentences after the spelling words; those
+    # sentences are skipped.
+    spelling_words, vocab_words, definitions = [], [], {}
     in_vocab = has_spelling_header = False
     for line in read_list_text(name).splitlines():
         if line.strip() == SPELLING_HEADER:
@@ -399,8 +395,6 @@ def load_list(name):
             continue
         if not in_vocab and has_spelling_header:
             spelling_words.append(word)
-            if extra:
-                sentences[word] = extra
         # Older lists kept definitions next to spelling words; treat those as vocabulary words
         elif in_vocab or extra:
             vocab_words.append(word)
@@ -408,15 +402,11 @@ def load_list(name):
                 definitions[word] = extra
         else:
             spelling_words.append(word)
-    return spelling_words, vocab_words, definitions, sentences
+    return spelling_words, vocab_words, definitions
 
 
-def save_list(name, spelling_words, vocab_words, definitions, sentences):
-    if any(sentences.get(w) for w in spelling_words):
-        lines = [SPELLING_HEADER] + [f"{w}\t{sentences.get(w, '')}".rstrip("\t") for w in spelling_words]
-    else:
-        # Without sentences, keep the plain one-word-per-line format
-        lines = list(spelling_words)
+def save_list(name, spelling_words, vocab_words, definitions):
+    lines = list(spelling_words)
     if vocab_words:
         lines.append(VOCAB_HEADER)
         lines += [f"{word}\t{definitions.get(word, '')}" for word in vocab_words]
@@ -451,17 +441,16 @@ def forget_table_edits():
     state.editor_ready = False
 
 
-def new_row(word="", definition="", sentence=""):
+def new_row(word="", definition=""):
     # Each row gets an id that's never reused, so its text boxes keep their own values
     state.next_id = state.get("next_id", 0) + 1
     state[f"w{state.next_id}"] = word
     state[f"d{state.next_id}"] = definition
-    state[f"s{state.next_id}"] = sentence
     return state.next_id
 
 
 def setup_editor():
-    state.spelling_ids = [new_row(w, sentence=state.sentences.get(w, "")) for w in state.spelling_words]
+    state.spelling_ids = [new_row(w) for w in state.spelling_words]
     state.vocab_ids = [new_row(w, state.definitions.get(w, "")) for w in state.vocab_words]
     state.list_name_input = state.list_name
     state.editor_ready = True
@@ -500,26 +489,9 @@ def look_up_missing():
         state.notice += " No definition found for: " + ", ".join(not_found) + "."
 
 
-def look_up_missing_sentences():
-    found, not_found = 0, []
-    for i in state.spelling_ids:
-        word = " ".join(state.get(f"w{i}", "").split())
-        if word and not state.get(f"s{i}", "").strip():
-            example = built_in_sentences(word)
-            if example:
-                state[f"s{i}"] = example
-                found += 1
-            else:
-                not_found.append(word)
-    state.notice = f"Filled in sentences for {found} word{'' if found == 1 else 's'}."
-    if not_found:
-        state.notice += (" No built-in sentences for: " + ", ".join(not_found) + ". Type your own in "
-                         + ("its box" if len(not_found) == 1 else "their boxes") + ".")
-
-
 def add_sound_alikes():
-    # Adds two words that sound alike as spelling words, each with sentences that show which one is meant.
-    # A word already in the list keeps its place and only gets a sentence if it doesn't have one.
+    # Adds two words that sound alike as spelling words; a word already in the list keeps its place.
+    # Claude's sentences show which one is meant, since it sees both words in the list.
     words = [" ".join(state.get(k, "").split()) for k in ("alike_1", "alike_2")]
     if not all(words):
         state.notice = "Type both sound-alike words first."
@@ -531,37 +503,34 @@ def add_sound_alikes():
     if problems:
         state.notice = " ".join(problems)
         return
-    rows = {" ".join(state.get(f"w{i}", "").split()).lower(): i for i in state.spelling_ids}
-    not_found = []
+    in_list = {" ".join(state.get(f"w{i}", "").split()).lower() for i in state.spelling_ids}
     for word in words:
-        row = rows.get(word.lower())
-        if row is not None and state.get(f"s{row}", "").strip():
-            continue
-        sentence = built_in_sentences(word)
-        if not sentence:
-            not_found.append(word)
-        if row is None:
-            state.spelling_ids.append(new_row(word, sentence=sentence))
-        else:
-            state[f"s{row}"] = sentence
+        if word.lower() not in in_list:
+            state.spelling_ids.append(new_row(word))
     state.notice = f"Added {words[0]} and {words[1]}."
-    if not_found:
-        state.notice += (" No built-in sentences for: " + ", ".join(not_found) + ". Type your own in "
-                         + ("its box" if len(not_found) == 1 else "their boxes")
-                         + ", so it's clear from the sentence alone which word is meant.")
     state.alike_1 = state.alike_2 = ""
 
 
-def editor_pairs(ids, field="d"):
-    # The (word, definition) pairs currently typed into the editor, skipping blank rows;
-    # with field="s", the (word, sentence) pairs instead
-    pairs = [(" ".join(state.get(f"w{i}", "").split()), " ".join(state.get(f"{field}{i}", "").split())) for i in ids]
+def editor_pairs(ids):
+    # The (word, definition) pairs currently typed into the editor, skipping blank rows
+    pairs = [(" ".join(state.get(f"w{i}", "").split()), " ".join(state.get(f"d{i}", "").split())) for i in ids]
     return [(w, d) for w, d in pairs if w]
 
 
-def hide_word(text, word):
-    # Blanks out the word wherever it appears on its own (not inside longer words), ignoring case
-    return re.sub(r"(?<!\w)" + re.escape(word) + r"(?!\w)", "_____", text, flags=re.IGNORECASE)
+def hide_word(text, word, inside_words=False):
+    # Blanks out the word, ignoring case, along with disguised copies that would give the spelling away:
+    # letters split up by spaces or punctuation ("a m b-u.l a n c e") and the word written backwards.
+    # Disguised copies are only hidden when they stand on their own (not inside longer words); with
+    # inside_words, the word written normally is hidden inside longer words too ("run" in "running").
+    if inside_words:
+        text = re.sub(re.escape(word), "_____", text, flags=re.IGNORECASE)
+    letters = [c for c in word if c.isalnum()]
+    if not letters:
+        return text
+    between = r"[\W_]*"  # anything that isn't a letter or digit
+    pattern = "|".join(between.join(re.escape(c) for c in spelling)
+                       for spelling in {"".join(letters), "".join(reversed(letters))})
+    return re.sub(r"(?<![^\W_])(?:" + pattern + r")(?![^\W_])", "_____", text, flags=re.IGNORECASE)
 
 
 # Shared browser-side speech code: the voice list only exists in the browser, so the chosen voice is
@@ -684,6 +653,8 @@ def start_practice(mode=None):
             state.notice = f"{name} has no spelling words to test yet."
             go("view")
             return
+        # Example sentences tell apart words that sound alike, like weather and whether
+        state.sentences = example_sentences(state.test_words)
     state.current = 0
     state.correct_count = 0
     state.mistakes = []
@@ -741,7 +712,7 @@ if state.screen == "home":
             st.rerun()
         if spelling or definition or view:
             try:
-                state.spelling_words, state.vocab_words, state.definitions, state.sentences = load_list(name)
+                state.spelling_words, state.vocab_words, state.definitions = load_list(name)
             except Exception as e:
                 storage_error(f"open {name}", e)
                 continue
@@ -767,7 +738,6 @@ elif state.screen == "count":
             state.spelling_words = []
             state.vocab_words = []
             state.definitions = {}
-            state.sentences = {}
             state.list_name = ""
             forget_table_edits()
             go("enter")
@@ -786,12 +756,6 @@ elif state.screen == "enter":
         word = " ".join(st.text_input("Word").split())
         is_vocab = st.checkbox("This is a vocabulary word")
         definition = st.text_input("Definition (vocabulary words only)").strip()
-        sentence = " ".join(st.text_input(
-            "Example sentence (spelling words only, optional)",
-            help="Shown during the spelling test, with the word blanked out, to tell apart words "
-                 "that sound alike. For example, for weather: The weather is very changeable. "
-                 "Common sound-alike words already have sentences built in, so you can leave it blank "
-                 "for those.").split())
         if st.form_submit_button("Add word", type="primary"):
             # Only accept dictionary words, so typos don't end up in the list
             problem = check_entry(word)
@@ -800,9 +764,6 @@ elif state.screen == "enter":
             elif definition and not is_vocab:
                 st.error("Only vocabulary words have definitions. Check \"This is a vocabulary word\" "
                          "or clear the definition.")
-            elif sentence and is_vocab:
-                st.error("Only spelling words have example sentences. Uncheck \"This is a vocabulary word\" "
-                         "or clear the sentence.")
             else:
                 if is_vocab:
                     state.vocab_words.append(word)
@@ -810,8 +771,6 @@ elif state.screen == "enter":
                         state.definitions[word] = definition
                 else:
                     state.spelling_words.append(word)
-                    if sentence:
-                        state.sentences[word] = sentence
                 go("enter" if entered + 1 < state.word_count else "review")
     if state.spelling_words:
         st.write("Spelling words so far: " + ", ".join(state.spelling_words))
@@ -832,25 +791,19 @@ elif state.screen in ("review", "view"):
     show_notice()
 
     st.markdown("**Spelling words** (spelling test only)")
-    st.caption("Add an example sentence to tell apart words that sound alike, like weather and whether. "
-               "It's shown during the test with the word blanked out.")
+    st.caption("When a spelling test starts, Claude writes an example sentence for each word to tell "
+               "apart words that sound alike, like weather and whether. It's shown with the word blanked out.")
     for i in state.spelling_ids:
-        word_col, sentence_col, move_col, delete_col = st.columns([3, 5, 2, 1], vertical_alignment="center")
+        word_col, move_col, delete_col = st.columns([8, 2, 1], vertical_alignment="center")
         word_col.text_input("Word", key=f"w{i}", label_visibility="collapsed", placeholder="Word")
-        sentence_col.text_input("Sentence", key=f"s{i}", label_visibility="collapsed",
-                                placeholder="Example sentence (optional)")
         move_col.button("Move to vocab", key=f"move{i}", on_click=move_row, args=(i, True),
                         use_container_width=True)
         delete_col.button("✕", key=f"delete{i}", on_click=delete_row, args=(i,), help="Delete this word")
-    add_spelling_col, sentences_col = st.columns(2)
-    add_spelling_col.button("+ Add spelling word", on_click=add_row, args=(False,))
-    with sentences_col:
-        st.button("Fill in built-in sentences", on_click=look_up_missing_sentences,
-                  help="Common sound-alike words, like weather and whether, have sentences written for them.")
+    st.button("+ Add spelling word", on_click=add_row, args=(False,))
 
     st.markdown("**Add sound-alike words**")
     st.caption("Type two words that sound the same, like weather and whether. Both are added as "
-               "spelling words, each with two sentences that show which one is meant.")
+               "spelling words, and Claude's sentences will show which one is meant.")
     first_col, second_col, alike_col = st.columns([3, 3, 2], vertical_alignment="bottom")
     first_col.text_input("First word", key="alike_1", placeholder="weather")
     second_col.text_input("Second word", key="alike_2", placeholder="whether")
@@ -885,7 +838,6 @@ elif state.screen in ("review", "view"):
         go("home")
 
     spelling_pairs = editor_pairs(state.spelling_ids)
-    sentence_pairs = editor_pairs(state.spelling_ids, "s")
     vocab_pairs = editor_pairs(state.vocab_ids)
     if save or skip:
         # Re-check every word, since edits could have added typos
@@ -902,26 +854,13 @@ elif state.screen in ("review", "view"):
             state.spelling_words = [w for w, _ in spelling_pairs]
             state.vocab_words = [w for w, _ in vocab_pairs]
             state.definitions = {w: d for w, d in vocab_pairs if d}
-            state.sentences = {w: s for w, s in sentence_pairs if s}
             saved = True
             if save:
                 try:
-                    save_list(name, state.spelling_words, state.vocab_words, state.definitions, state.sentences)
+                    save_list(name, state.spelling_words, state.vocab_words, state.definitions)
                 except Exception as e:
                     storage_error(f"save {name}", e)
                     saved = False
-            if saved and save:
-                # Typed sentences (ones that aren't already the built-in ones) are used in every list from now on
-                typed = {w.lower().replace("’", "'"): s for w, s in state.sentences.items()
-                         if w in state.spelling_words and s != built_in_sentences(w)}
-                try:
-                    save_sentences_for_all_lists(typed)
-                except Exception as e:
-                    # The list itself is saved; only sharing the sentences with other lists failed
-                    state.notice = (storage_error_message("add the sentences to homophones.py", e)
-                                    + " The list itself was saved.")
-                    if viewing:
-                        show_notice()
             if saved and viewing:
                 st.success(f"Saved {len(state.spelling_words)} spelling words and "
                            f"{len(state.vocab_words)} vocabulary words to {name}.")
@@ -935,12 +874,12 @@ elif state.screen == "practice":
 
     if state.mode == "definition":
         # Hide the word itself if the definition happens to use it
-        clue = re.sub(re.escape(word), "_____", state.definitions[word], flags=re.IGNORECASE)
+        clue = hide_word(state.definitions[word], word, inside_words=True)
         st.write("Type the word that matches this definition:")
         st.info(clue)
     else:
         # A sentence tells apart words that sound alike, like weather and whether
-        sentence = state.sentences.get(word) or built_in_sentences(word)
+        sentence = state.sentences.get(word)
         if sentence:
             st.info(hide_word(sentence, word))
         st.write("Press Enter with no answer to hear the word again.")
