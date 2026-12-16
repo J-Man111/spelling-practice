@@ -151,9 +151,11 @@ each word read aloud, sees your sentence with the word blanked out, and types th
 You get the whole spelling list. For every word, write one short sentence (two at most) that:
 - uses the word exactly once, spelled exactly as given (same letters, same capitals, no added \
 endings like -s or -ed), because that is the part that gets blanked out;
-- makes clear from the sentence alone which word is meant, which matters most for words that sound \
-like another word (weather / whether, their / there / they're), so the meaning can't fit the \
-sound-alike;
+- gives enough clues that, with the word blanked out, someone who knows what the word means could \
+work out which word goes in the blank from the sentence alone, without hearing it. The word should be \
+the only natural fit: "The _____ howled at the moon all night" works for wolf, but "I saw a _____ \
+today" doesn't, because many words fit. This matters most for words that sound like another word \
+(weather / whether, their / there / they're): the sound-alike must not fit the blank;
 - never contains another word from the list that sounds the same, and never gives away the spelling \
 (no spelled-out letters, no hints about how it's written);
 - uses simple, everyday words a child of about 8 to 12 understands.
