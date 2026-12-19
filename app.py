@@ -446,6 +446,7 @@ state.setdefault("misspelled", [])
 state.setdefault("list_name", "")
 state.setdefault("notice", None)
 state.setdefault("speak_id", 0)
+state.setdefault("test_id", 0)
 
 
 def go(screen):
@@ -600,26 +601,197 @@ def say(text):
     )
 
 
-def disable_spellcheck():
-    # Streamlit's text inputs have no spellcheck option, so switch off the browser's red underlines
-    # (and phone autocorrect, which would fix the spelling for you) from a tiny hidden frame.
-    # The observer catches the answer box again whenever Streamlit redraws it.
-    components.html(
-        """<script>
-        const doc = window.parent.document;
-        function quiet() {
-            doc.querySelectorAll("input[type=text], input:not([type]), textarea").forEach(el => {
-                if (el.getAttribute("spellcheck") !== "false") {
-                    el.setAttribute("spellcheck", "false");
-                    el.setAttribute("autocorrect", "off");
-                    el.setAttribute("autocapitalize", "off");
-                }
-            });
+# The test lock: it runs in the app page itself (not in a throwaway component frame), so it keeps
+# working across Streamlit's reruns. During a test it switches off every kind of spelling help on
+# the answer box, blocks right-click, copy, paste and drag, keeps the test in full screen (on
+# Chromium browsers it also captures Alt+Tab and the Windows key there), warns before the tab or
+# app is closed, and notes every time the student leaves full screen or switches away. A web page
+# can't stop someone from leaving, so that's shown on the results instead.
+LOCK_JS = r"""
+(function () {
+    if (window.__testLock) return;
+    const doc = document;
+    // On Streamlit Community Cloud the app runs inside a frame, so full screen and keyboard lock
+    // go to the highest window this page is allowed to reach
+    let topWin = window;
+    try { while (topWin.parent !== topWin && topWin.parent.document) topWin = topWin.parent; } catch (e) {}
+    const topDoc = topWin.document;
+    const canFullscreen = !!(topDoc.fullscreenEnabled && topDoc.documentElement.requestFullscreen);
+    const lock = window.__testLock = {active: false, testId: null, events: []};
+
+    // Spellcheck, autocorrect, Edge/Chrome writing suggestions, autofill, Grammarly, Microsoft
+    // Editor and LanguageTool each listen to a different attribute
+    const QUIET = {spellcheck: "false", autocorrect: "off", autocapitalize: "off", autocomplete: "off",
+        writingsuggestions: "false", "data-gramm": "false", "data-gramm_editor": "false",
+        "data-enable-grammarly": "false", "data-ms-editor": "false", "data-lt-active": "false"};
+    function quiet() {
+        if (!lock.active) return;
+        doc.querySelectorAll("input[type=text], input:not([type]), textarea").forEach(el => {
+            for (const [name, value] of Object.entries(QUIET))
+                if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+        });
+    }
+    new MutationObserver(quiet).observe(doc.body, {childList: true, subtree: true, attributes: true,
+        attributeFilter: Object.keys(QUIET)});
+
+    const overlay = doc.createElement("div");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;display:none;flex-direction:column;" +
+        "align-items:center;justify-content:center;gap:14px;padding:2rem;text-align:center;cursor:pointer;" +
+        "background:rgba(14,17,23,.96);color:#fff;font:20px 'Source Sans Pro',sans-serif";
+    const title = doc.createElement("div");
+    title.style.cssText = "font-size:30px;font-weight:600";
+    title.textContent = "Spelling test";
+    const message = doc.createElement("div");
+    const hint = doc.createElement("div");
+    hint.style.opacity = ".8";
+    overlay.append(title, message, hint);
+    doc.body.appendChild(overlay);
+
+    function showOverlay(text) {
+        if (!lock.active) return;
+        message.textContent = text;
+        hint.textContent = canFullscreen ? "Click anywhere to go back to the test in full screen."
+                                         : "Click anywhere to go back to the test.";
+        overlay.style.display = "flex";
+    }
+    function focusAnswer() {
+        const box = doc.querySelector('input[aria-label="Your answer"]');
+        if (box) box.focus();
+    }
+    function lockKeys() {
+        // Captures Escape (it must be held to leave full screen), Alt+Tab and the Windows key
+        const kb = topWin.navigator.keyboard;
+        if (kb && kb.lock) kb.lock().catch(() => {});
+    }
+    function goBack() {
+        if (canFullscreen && !topDoc.fullscreenElement) {
+            topDoc.documentElement.requestFullscreen({navigationUI: "hide"}).then(lockKeys).catch(() => {});
+        } else {
+            overlay.style.display = "none";
+            lockKeys();
+            focusAnswer();
         }
+    }
+    overlay.addEventListener("click", goBack);
+
+    function note(what) { if (lock.active) lock.events.push(what); }
+
+    topDoc.addEventListener("fullscreenchange", () => {
+        if (!lock.active) return;
+        if (topDoc.fullscreenElement) {
+            overlay.style.display = "none";
+            focusAnswer();
+        } else {
+            note("Left full screen");
+            showOverlay("You left full screen. That will show on your results.");
+        }
+    });
+
+    // Switching windows or tabs: focus moving into one of the app's own frames doesn't count
+    let away = false;
+    function checkAway() {
+        setTimeout(() => {
+            if (!lock.active) return;
+            const gone = topDoc.hidden || !topDoc.hasFocus();
+            if (gone && !away) {
+                away = true;
+                note("Switched to another window or tab");
+                showOverlay("You switched away from the test. That will show on your results.");
+            } else if (!gone) {
+                away = false;
+            }
+        }, 150);
+    }
+    topWin.addEventListener("blur", checkAway);
+    topWin.addEventListener("focus", checkAway);
+    topDoc.addEventListener("visibilitychange", checkAway);
+
+    const stop = e => { if (lock.active) { e.preventDefault(); e.stopPropagation(); } };
+    for (const type of ["contextmenu", "copy", "cut", "paste", "drop", "dragstart"])
+        doc.addEventListener(type, stop, true);
+    // Paste, drop and accepting a spelling suggestion all arrive as these kinds of input
+    const BLOCKED_INPUT = ["insertFromPaste", "insertFromPasteAsQuotation", "insertFromDrop",
+                           "insertFromYank", "insertReplacementText"];
+    doc.addEventListener("beforeinput", e => { if (BLOCKED_INPUT.includes(e.inputType)) stop(e); }, true);
+    doc.addEventListener("keydown", e => {
+        if (!lock.active) return;
+        const key = e.key.toLowerCase();
+        const mod = e.ctrlKey || e.metaKey;
+        if (key === "f12" || key === "contextmenu" ||
+            (key === "tab" && e.target.tagName === "INPUT") ||  // Tab accepts inline word suggestions
+            (mod && "cvxfgpsuhjo".includes(key) && key.length === 1) ||
+            (mod && e.shiftKey && "icj".includes(key) && key.length === 1)) stop(e);
+    }, true);
+
+    const warn = e => { if (lock.active) { e.preventDefault(); e.returnValue = ""; } };
+    topWin.addEventListener("beforeunload", warn);
+    if (topWin !== window) window.addEventListener("beforeunload", warn);
+
+    lock.start = testId => {
+        if (testId !== lock.testId) { lock.testId = testId; lock.events = []; away = false; }
+        lock.active = true;
         quiet();
-        new MutationObserver(quiet).observe(doc.body, {childList: true, subtree: true});
+        if (canFullscreen && !topDoc.fullscreenElement)
+            showOverlay("The test runs in full screen. Copying, pasting, right-clicking and spelling " +
+                        "suggestions are switched off, and leaving the test will show on your results.");
+    };
+    lock.stop = () => {
+        lock.active = false;
+        overlay.style.display = "none";
+        const kb = topWin.navigator.keyboard;
+        if (kb && kb.unlock) kb.unlock();
+        if (topDoc.fullscreenElement) topDoc.exitFullscreen().catch(() => {});
+    };
+})();
+"""
+
+
+def test_lock(active):
+    # Installs the lock into the app page once, then switches it on for this test or off again
+    call = f"start({state.test_id})" if active else "stop()"
+    components.html(
+        f"""<script>
+        const page = window.parent;
+        if (!page.__testLock) {{
+            const s = page.document.createElement("script");
+            s.textContent = {json.dumps(LOCK_JS)};
+            page.document.head.appendChild(s);
+        }}
+        page.__testLock.{call};
         </script>""",
         height=0,
+    )
+
+
+def lock_report():
+    # Ends the lock and shows on the results whether the student left the test
+    test_lock(False)
+    components.html(
+        """
+        <style>
+            body { margin: 0; font-family: "Source Sans Pro", sans-serif; font-size: 16px; }
+            div { padding: 12px 16px; border-radius: 8px; }
+            .ok { background: rgba(33, 195, 84, .12); color: #177233; }
+            .bad { background: rgba(255, 43, 43, .1); color: #7d353b; }
+            @media (prefers-color-scheme: dark) { .ok { color: #3dd56d; } .bad { color: #ff6c6c; } }
+        </style>
+        <div id="report"></div>
+        <script>
+        const lock = window.parent.__testLock;
+        const events = lock ? lock.events : [];
+        const box = document.getElementById("report");
+        if (!events.length) {
+            box.className = "ok";
+            box.textContent = "Stayed in the test the whole time.";
+        } else {
+            const counts = {};
+            for (const e of events) counts[e] = (counts[e] || 0) + 1;
+            box.className = "bad";
+            box.textContent = "Left the test during the test: " + Object.entries(counts)
+                .map(([what, n]) => what + " (" + n + (n === 1 ? " time)" : " times)")).join(", ");
+        }
+        </script>""",
+        height=70,
     )
 
 
@@ -678,6 +850,7 @@ def start_practice(mode=None):
         # Shuffled only after the sentences are fetched: they're kept by the list's own order, so a
         # new order each test doesn't mean asking Claude again
         random.shuffle(state.test_words)
+    state.test_id += 1  # a new test starts a fresh record of leaving the test
     state.current = 0
     state.correct_count = 0
     state.mistakes = []
@@ -930,7 +1103,7 @@ elif state.screen == "practice":
     with st.form("answer_form", clear_on_submit=True):
         answer = st.text_input("Your answer", autocomplete="off")
         submitted = st.form_submit_button("Check", type="primary")
-    disable_spellcheck()
+    test_lock(True)
     if state.mode == "spelling" and (st.button("Hear again") or not submitted or answer == ""):
         say(word)
     elif submitted and answer != "":
@@ -951,6 +1124,7 @@ elif state.screen == "practice":
 elif state.screen == "results":
     st.subheader("Test completed")
     st.metric("Score", f"{state.correct_count} out of {len(state.test_words)} correct")
+    lock_report()
     if state.mistakes:
         st.write("Words to work on:")
         st.dataframe(state.mistakes, hide_index=True)
