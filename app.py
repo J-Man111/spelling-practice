@@ -633,6 +633,9 @@ LOCK_JS = r"""
     }
     new MutationObserver(quiet).observe(doc.body, {childList: true, subtree: true, attributes: true,
         attributeFilter: Object.keys(QUIET)});
+    // Also check four times a second all through the test, and switch spellcheck or spelling
+    // suggestions back off if anything turned them on (an endless loop would freeze the page)
+    setInterval(quiet, 250);
 
     const overlay = doc.createElement("div");
     overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;display:none;flex-direction:column;" +
@@ -715,6 +718,9 @@ LOCK_JS = r"""
     doc.addEventListener("beforeinput", e => { if (BLOCKED_INPUT.includes(e.inputType)) stop(e); }, true);
     doc.addEventListener("keydown", e => {
         if (!lock.active) return;
+        // Browsers never let a page stop someone leaving full screen, but the very next key they
+        // press puts the test back in full screen instead of typing anything
+        if (canFullscreen && !topDoc.fullscreenElement && e.key !== "Escape") { stop(e); goBack(); return; }
         const key = e.key.toLowerCase();
         const mod = e.ctrlKey || e.metaKey;
         if (key === "f12" || key === "contextmenu" ||
